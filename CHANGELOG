@@ -1,3 +1,20 @@
+Version 2.2.3 (2026-12-01)
+--------------------------
+Bump google-cloud-bigquery to 2.77.0 and google-cloud-bigquerystorage to 3.39.0 (#54)
+Remove setup guide from the README (#53)
+docs: live release badge and fixed releases link in README (#51) (#52)
+Bump azure-identity, jackson, guava, snappy (#45)
+Persist checkout credentials so Claude mentions can fetch (#41)
+Move Docker publishing to the two-stage pipeline, publishing public and -private images, and gate final releases (#36)
+Bump common-streams to 0.29.0 (#50)
+Invalidate the BigQuery writer through its Coldswap lease (#49)
+Bump common-streams to 0.29.0-M1 (#48)
+Restructure Dependencies.scala around per-module security overrides (#46)
+Tag Docker images as latest only for final releases (#44)
+Document healthProbe in the reference configs (#43)
+Bump common-streams to 0.27.1 (#39)
+Harden claude.yml workflow against prompt injection
+
 Version 2.2.2 (2026-10-24)
 --------------------------
 ITS-2185: chore(ci): remove Snyk steps (#33)

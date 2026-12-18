@@ -8,14 +8,15 @@
  */
 package com.snowplowanalytics.snowplow.bigquery
 
-import cats.effect.{Async, Resource, Sync}
+import cats.effect.{Async, Resource}
 import cats.implicits._
 import fs2.Stream
 
 import com.snowplowanalytics.snowplow.streams.SourceAndAck
 import com.snowplowanalytics.snowplow.runtime.{Metrics => CommonMetrics}
+import com.snowplowanalytics.snowplow.runtime.Metrics.Destination.PrometheusAndStatsd
 
-import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
 trait Metrics[F[_]] {
   def addGood(count: Long): F[Unit]
@@ -35,14 +36,14 @@ object Metrics {
   ): Resource[F, Metrics[F]] =
     CommonMetrics.build(config.statsd, config.prometheus).evalMap { entries =>
       for {
-        goodCounter <- entries.counter("events_good")
-        badCounter <- entries.counter("events_bad")
-        latencyTimer <- entries.timer("latency_millis", sourceAndAck.currentStreamLatency)
-        e2eTimer <- entries.timer("e2e_latency_millis", Sync[F].pure(None))
+        goodCounter <- entries.counter("events_good", PrometheusAndStatsd)
+        badCounter <- entries.counter("events_bad", PrometheusAndStatsd)
+        latencyGauge <- entries.lagGauge("latency", sourceAndAck.currentStreamLatency, PrometheusAndStatsd)
+        e2eTimer <- entries.timer("e2e_latency", 1.second, PrometheusAndStatsd)
       } yield new Metrics[F] {
         def addGood(count: Long): F[Unit]                      = goodCounter.add(count)
         def addBad(count: Long): F[Unit]                       = badCounter.add(count)
-        def setLatency(latency: FiniteDuration): F[Unit]       = latencyTimer.record(latency)
+        def setLatency(latency: FiniteDuration): F[Unit]       = latencyGauge.record(latency)
         def setE2ELatency(e2eLatency: FiniteDuration): F[Unit] = e2eTimer.record(e2eLatency)
 
         def scrape: F[String]          = entries.scrape

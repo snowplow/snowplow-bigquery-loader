@@ -85,8 +85,7 @@ object Processing {
    *
    * @param toBeInserted
    *   Events from this batch which have not yet been inserted. Events are dropped from this list
-   *   once they have either failed or got inserted. Implemented as a Vector because we need to do
-   *   lookup by index.
+   *   once they have either failed or got inserted.
    * @param v2Entities
    *   The typed Fields for self-describing entities in this batch.
    * @param origBatchSize
@@ -194,7 +193,7 @@ object Processing {
         rows,
         fields,
         countBytes,
-        events.size + parseFailures.size,
+        events.size.toLong + parseFailures.size,
         parseFailures.prepend(moreBad),
         tokens,
         earliestCollectorTstamp
@@ -266,13 +265,12 @@ object Processing {
     def handlingServerSideSchemaMismatches(env: Environment[F]): F[Writer.WriteResult] = {
       def onFailure(wr: Writer.WriteResult, details: RetryDetails): F[Unit] = {
         val msg = show"Newly added columns have not yet propagated to the BigQuery Writer server-side. $details"
-        val log = wr match {
+        wr match {
           case Writer.WriteResult.ServerSideSchemaMismatch(e) if details.retriesSoFar > errorsAllowedWithShortLogging =>
             Logger[F].warn(e)(msg)
           case _ =>
             Logger[F].warn(msg)
         }
-        log *> env.writer.closed.use_
       }
       attempt
         .retryingOnFailures(
@@ -285,17 +283,16 @@ object Processing {
         )
     }
 
-    def handlingWriterWasClosedByEarlierErrors(env: Environment[F]): F[Writer.WriteResult] = {
+    def handlingWriterWasClosedByEarlierErrors: F[Writer.WriteResult] = {
       def onFailure(wr: Writer.WriteResult, details: RetryDetails): F[Unit] = {
         val msg =
           "BigQuery Writer was already closed by an earlier exception in a different Fiber.  Will reset the Writer and try again immediately"
-        val log = wr match {
+        wr match {
           case Writer.WriteResult.WriterWasClosedByEarlierError(e) if details.retriesSoFar > errorsAllowedWithShortLogging =>
             Logger[F].warn(e)(msg)
           case _ =>
             Logger[F].warn(msg)
         }
-        log *> env.writer.closed.use_
       }
       val retryImmediately = PolicyDecision.DelayAndRetry(Duration.Zero)
       attempt
@@ -319,8 +316,17 @@ object Processing {
       batch.pure[F]
     else
       env.writer.opened
-        .use(_.write(batch.toBeInserted.map(_._2)))
-        .handlingWriterWasClosedByEarlierErrors(env)
+        .use { lease =>
+          lease.value
+            .write(batch.toBeInserted.map(_._2))
+            .flatTap {
+              case Writer.WriteResult.ServerSideSchemaMismatch(_) | Writer.WriteResult.WriterWasClosedByEarlierError(_) =>
+                lease.invalidate
+              case _ =>
+                Sync[F].unit
+            }
+        }
+        .handlingWriterWasClosedByEarlierErrors
         .handlingServerSideSchemaMismatches(env)
         .flatMap {
           case Writer.WriteResult.SerializationFailures(failures) =>
@@ -352,7 +358,7 @@ object Processing {
   ): Pipe[F, BatchAfterTransform, BatchAfterTransform] =
     _.evalTap { batch =>
       env.writer.opened
-        .use(_.descriptor)
+        .use(_.value.descriptor)
         .flatMap { descriptor =>
           val fieldsToAdd = BigQuerySchemaUtils.alterTableRequired(descriptor, batch.entities)
           if (fieldsToAdd.nonEmpty) {
@@ -370,15 +376,19 @@ object Processing {
 
   private def openWriterUntilFieldsExist[F[_]: Async](env: Environment[F], fieldsToExist: FieldList): F[Unit] =
     env.writer.opened
-      .use(_.descriptor)
+      .use { lease =>
+        for {
+          descriptor <- lease.value.descriptor
+          fieldsExist = !BigQuerySchemaUtils.fieldsMissingFromDescriptor(descriptor, fieldsToExist)
+          _ <- lease.invalidate.unlessA(fieldsExist)
+        } yield fieldsExist
+      }
       .retryingOnFailures(
-        policy = env.alterTableWaitPolicy,
-        wasSuccessful = { descriptor =>
-          (!BigQuerySchemaUtils.fieldsMissingFromDescriptor(descriptor, fieldsToExist)).pure[F]
-        },
+        policy        = env.alterTableWaitPolicy,
+        wasSuccessful = _.pure[F],
         onFailure = { case (_, details) =>
           val msg = show"Newly added columns have not yet propagated to the BigQuery Writer client-side. $details"
-          Logger[F].warn(msg) *> env.writer.closed.use_
+          Logger[F].warn(msg)
         }
       )
       .void
@@ -390,9 +400,9 @@ object Processing {
     _.evalTap { batch =>
       if (batch.badAccumulated.nonEmpty) {
         val serialized =
-          batch.badAccumulated.mapUnordered(badRow => BadRowsSerializer.withMaxSize(badRow, badRowProcessor, env.badRowMaxSize))
+          batch.badAccumulated.map(badRow => BadRowsSerializer.withMaxSize(badRow, badRowProcessor, env.badRowMaxSize))
         env.badSink
-          .sinkSimple(serialized)
+          .sinkSimple(serialized.view)
           .onError { _ =>
             env.appHealth.beUnhealthyForRuntimeService(RuntimeService.BadSink)
           }
@@ -401,7 +411,8 @@ object Processing {
 
   private def sendMetrics[F[_]: Applicative](env: Environment[F]): Pipe[F, BatchAfterTransform, BatchAfterTransform] =
     _.evalTap { batch =>
-      env.metrics.addGood(batch.origBatchCount - batch.badAccumulated.size) *> env.metrics.addBad(batch.badAccumulated.size)
+      val countBad = batch.badAccumulated.size
+      env.metrics.addGood(batch.origBatchCount - countBad) *> env.metrics.addBad(countBad.toLong)
     }
 
   private def emitTokens[F[_]]: Pipe[F, BatchAfterTransform, Unique.Token] =

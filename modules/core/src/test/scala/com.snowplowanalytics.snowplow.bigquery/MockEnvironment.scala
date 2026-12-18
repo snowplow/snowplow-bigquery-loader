@@ -20,20 +20,12 @@ import com.snowplowanalytics.iglu.core.SchemaCriterion
 import com.snowplowanalytics.iglu.schemaddl.parquet.Field
 import com.snowplowanalytics.snowplow.runtime.{AppHealth, AppInfo, Retrying}
 import com.snowplowanalytics.snowplow.runtime.processing.Coldswap
-import com.snowplowanalytics.snowplow.streams.{
-  EventProcessingConfig,
-  EventProcessor,
-  ListOfList,
-  Sink,
-  Sinkable,
-  SourceAndAck,
-  TokenedEvents
-}
+import com.snowplowanalytics.snowplow.streams.{EventProcessingConfig, EventProcessor, Sink, Sinkable, SourceAndAck, TokenedEvents}
 import com.snowplowanalytics.snowplow.streams.compression.DecompressionConfig
 import com.snowplowanalytics.snowplow.bigquery.processing.{BigQueryRetrying, TableManager, Writer}
 import com.snowplowanalytics.snowplow.bigquery.MockEnvironment.State
 
-import scala.concurrent.duration.{DurationInt, FiniteDuration}
+import scala.concurrent.duration.{Duration, DurationInt, FiniteDuration}
 
 case class MockEnvironment(state: Ref[IO, State], environment: Environment[IO])
 
@@ -83,7 +75,7 @@ object MockEnvironment {
   ): Resource[IO, MockEnvironment] =
     for {
       state <- Resource.eval(Ref[IO].of(State(Vector.empty[Action], Nil, Vector.empty[String])))
-      writerResource <- Resource.eval(testWriter(state, mocks.writerResponses, mocks.descriptors))
+      writerResource <- Resource.eval(testWriter(state, mocks.writerResponses, mocks.descriptors, mocks.writeDuration))
       writerColdswap <- Coldswap.make(writerResource)
     } yield {
       val env = Environment(
@@ -98,9 +90,9 @@ object MockEnvironment {
         appHealth            = testAppHealth(state),
         alterTableWaitPolicy = BigQueryRetrying.policyForAlterTableWait[IO](retriesConfig),
         batching = Config.Batching(
-          maxBytes              = 10000000,
+          maxBytes              = mocks.maxBatchBytes,
           maxDelay              = 10.seconds,
-          writeBatchConcurrency = 1
+          writeBatchConcurrency = mocks.writeBatchConcurrency
         ),
         cpuParallelism = CpuParallelism(
           parseBytes = 1,
@@ -121,7 +113,10 @@ object MockEnvironment {
     badSinkResponse: Response[Unit],
     addColumnsResponse: Response[FieldList],
     descriptors: List[Descriptors.Descriptor],
-    decompression: DecompressionConfig = DecompressionConfig(maxBytesInBatch = 5242880, maxBytesSinglePayload = 10000000)
+    decompression: DecompressionConfig = DecompressionConfig(maxBytesInBatch = 5242880, maxBytesSinglePayload = 10000000),
+    maxBatchBytes: Long                = 10000000L,
+    writeBatchConcurrency: Int         = 1,
+    writeDuration: FiniteDuration      = Duration.Zero
   )
 
   object Mocks {
@@ -180,11 +175,11 @@ object MockEnvironment {
     }
 
   private def testBadSink(mockedResponse: Response[Unit], state: Ref[IO, State]): Sink[IO] = new Sink[IO] {
-    override def sink(batch: ListOfList[Sinkable]): IO[Unit] =
+    override def sink(batch: Iterable[Sinkable]): IO[Unit] =
       mockedResponse match {
         case Response.Success(_) =>
-          val strings = batch.asIterable.map(s => new String(s.bytes, java.nio.charset.StandardCharsets.UTF_8)).toVector
-          state.update(s => s.copy(actions = s.actions :+ SentToBad(batch.asIterable.size), writtenToBad = s.writtenToBad ++ strings))
+          val strings = batch.map(s => new String(s.bytes, java.nio.charset.StandardCharsets.UTF_8)).toVector
+          state.update(s => s.copy(actions = s.actions :+ SentToBad(strings.size), writtenToBad = s.writtenToBad ++ strings))
         case Response.ExceptionThrown(value) =>
           IO.raiseError(value)
       }
@@ -204,11 +199,14 @@ object MockEnvironment {
    * @param responses
    *   Responses that this mocked Writer should return each time someone calls `write`. If no
    *   responses given, then it will return with a successful response.
+   * @param writeDuration
+   *   How long each call to `write` takes before it returns its response
    */
   private def testWriter(
     stateRef: Ref[IO, State],
     responses: List[Response[Writer.WriteResult]],
-    descriptors: List[Descriptors.Descriptor]
+    descriptors: List[Descriptors.Descriptor],
+    writeDuration: FiniteDuration
   ): IO[Resource[IO, Writer[IO]]] =
     for {
       responseRef <- Ref[IO].of(responses)
@@ -224,6 +222,7 @@ object MockEnvironment {
 
           def write(rows: List[Map[String, AnyRef]]): IO[Writer.WriteResult] =
             for {
+              _ <- IO.whenA(writeDuration > Duration.Zero)(IO.sleep(writeDuration))
               response <- responseRef.modify {
                             case head :: tail => (tail, head)
                             case Nil          => (Nil, Response.Success(Writer.WriteResult.Success))

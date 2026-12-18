@@ -248,6 +248,15 @@
       # How often to send the heartbeat event
       "heartbeat": "60.minutes"
     }
+
+    # -- Open a HTTP server that returns OK only if the app is healthy
+    "healthProbe": {
+      "port": 8000
+
+      # -- Health probe becomes unhealthy if any received event is still not fully processed before
+      # -- this cutoff time
+      "unhealthyLatency": "5 minutes"
+    }
   }
 
   # -- Optional, configure telemetry

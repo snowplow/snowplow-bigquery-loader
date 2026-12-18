@@ -8,10 +8,6 @@
     # -- pubsub subscription for the source of enriched events
     "subscription": "projects/my-project/subscriptions/snowplow-enriched"
 
-    # -- Controls how many threads are used internally by the pubsub client library for fetching events.
-    # -- The number of threads is equal to this factor multiplied by the number of availble cpu cores
-    "parallelPullFactor": 0.5
-
     # -- Pubsub ack deadlines are extended for this duration when needed.
     "durationPerAckExtension": "15 seconds"
 
@@ -222,6 +218,15 @@
       }
       # How often to send the heartbeat event
       "heartbeat": "60.minutes"
+    }
+
+    # -- Open a HTTP server that returns OK only if the app is healthy
+    "healthProbe": {
+      "port": 8000
+
+      # -- Health probe becomes unhealthy if any received event is still not fully processed before
+      # -- this cutoff time
+      "unhealthyLatency": "5 minutes"
     }
   }
 

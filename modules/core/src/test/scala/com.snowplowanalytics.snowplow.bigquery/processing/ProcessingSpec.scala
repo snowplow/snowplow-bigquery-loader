@@ -26,7 +26,7 @@ import com.snowplowanalytics.snowplow.analytics.scalasdk.SnowplowEvent.{Contexts
 import com.snowplowanalytics.snowplow.bigquery.{AtomicDescriptor, MockEnvironment, RuntimeService}
 import com.snowplowanalytics.snowplow.bigquery.MockEnvironment.{Action, Mocks}
 import com.snowplowanalytics.snowplow.streams.TokenedEvents
-import com.snowplowanalytics.snowplow.streams.compression.{Compressor, DecompressionConfig, GzipCompressor, ZstdCompressor}
+import com.snowplowanalytics.snowplow.streams.compression.{CompressorFactory, DecompressionConfig}
 import com.github.luben.zstd.ZstdOutputStream
 
 import scala.concurrent.duration.DurationLong
@@ -51,6 +51,7 @@ class ProcessingSpec extends Specification with CatsEffect {
     Emit BadRows when the WriterProvider reports a problem with the data $e6
     Recover when the WriterProvider reports a server-side schema mismatch $e7
     Recover when the WriterProvider reports the write was closed by an earlier error  $e8
+    Replace the writer once when concurrent writes both report it was closed by an earlier error $e8Concurrent
     Mark app as unhealthy when sinking badrows fails $e9
     Mark app as unhealthy when writing to the Writer fails with runtime exception $e10
     Emit BadRows for an unknown schema, if exitOnMissingIgluSchema is false $e11 $e11Legacy
@@ -513,6 +514,37 @@ class ProcessingSpec extends Specification with CatsEffect {
     TestControl.executeEmbed(io)
   }
 
+  def e8Concurrent = {
+    val mocks = Mocks.default.copy(
+      writerResponses = List(
+        MockEnvironment.Response.Success(Writer.WriteResult.WriterWasClosedByEarlierError(new RuntimeException("boom!"))),
+        MockEnvironment.Response.Success(Writer.WriteResult.WriterWasClosedByEarlierError(new RuntimeException("boom!"))),
+        MockEnvironment.Response.Success(Writer.WriteResult.Success),
+        MockEnvironment.Response.Success(Writer.WriteResult.Success)
+      ),
+      maxBatchBytes         = 1L,
+      writeBatchConcurrency = 2,
+      writeDuration         = 1.second
+    )
+    val io = runTest(inputEvents(count = 2, good()), mocks) { case (_, control) =>
+      for {
+        _ <- Processing.stream(control.environment).compile.drain
+        state <- control.state.get
+      } yield state.actions.collect { case a @ (Action.OpenedWriter | Action.ClosedWriter | Action.WroteRowsToBigQuery(_)) =>
+        a
+      } should beEqualTo(
+        Vector(
+          Action.OpenedWriter,
+          Action.ClosedWriter,
+          Action.OpenedWriter,
+          Action.WroteRowsToBigQuery(2),
+          Action.WroteRowsToBigQuery(2)
+        )
+      )
+    }
+    TestControl.executeEmbed(io)
+  }
+
   def e9 = {
     val mocks = Mocks.default.copy(
       badSinkResponse = MockEnvironment.Response.ExceptionThrown(new RuntimeException("Some error when sinking bad data"))
@@ -877,25 +909,25 @@ object ProcessingSpec {
       TokenedEvents(serialized, token)
     }
 
-  private val zstdFactory = ZstdCompressor.factory(3)
-  private val gzipFactory = GzipCompressor.factory(6)
+  private val zstdFactory = CompressorFactory.zstd(3)
+  private val gzipFactory = CompressorFactory.gzip(6)
 
   def goodZstdCompressed(optCollectorTstamp: Option[Instant] = None): IO[TokenedEvents] =
-    mkEventBytes(2, optCollectorTstamp).map { case (ack, bytes) =>
-      TokenedEvents(Chunk(compress(zstdFactory, bytes)), ack)
+    mkEventBytes(2, optCollectorTstamp).flatMap { case (ack, bytes) =>
+      compress(zstdFactory, bytes).map(compressed => TokenedEvents(Chunk(compressed), ack))
     }
 
   def goodGzipCompressed(optCollectorTstamp: Option[Instant] = None): IO[TokenedEvents] =
-    mkEventBytes(2, optCollectorTstamp).map { case (ack, bytes) =>
-      TokenedEvents(Chunk(compress(gzipFactory, bytes)), ack)
+    mkEventBytes(2, optCollectorTstamp).flatMap { case (ack, bytes) =>
+      compress(gzipFactory, bytes).map(compressed => TokenedEvents(Chunk(compressed), ack))
     }
 
   def goodMixedCompressed(optCollectorTstamp: Option[Instant] = None): IO[TokenedEvents] =
-    mkEventBytes(3, optCollectorTstamp).map { case (ack, bytes) =>
-      val plain          = ByteBuffer.wrap(bytes(0))
-      val zstdCompressed = compress(zstdFactory, List(bytes(1)))
-      val gzipCompressed = compress(gzipFactory, List(bytes(2)))
-      TokenedEvents(Chunk(plain, zstdCompressed, gzipCompressed), ack)
+    mkEventBytes(3, optCollectorTstamp).flatMap { case (ack, bytes) =>
+      for {
+        zstdCompressed <- compress(zstdFactory, List(bytes(1)))
+        gzipCompressed <- compress(gzipFactory, List(bytes(2)))
+      } yield TokenedEvents(Chunk(ByteBuffer.wrap(bytes(0)), zstdCompressed, gzipCompressed), ack)
     }
 
   def corruptZstdCompressed: IO[TokenedEvents] =
@@ -921,11 +953,10 @@ object ProcessingSpec {
       id <- IO.randomUUID
       now <- IO.realTimeInstant
       collectorTstamp = optCollectorTstamp.fold(now)(identity)
-    } yield {
-      val goodTsv   = Event.minimal(id, collectorTstamp, "0.0.0", "0.0.0").toTsv.getBytes(StandardCharsets.UTF_8)
-      val oversized = Array.fill[Byte](oversizedBytes)('a'.toByte)
-      TokenedEvents(Chunk(compress(zstdFactory, List(goodTsv, oversized))), ack)
-    }
+      goodTsv         = Event.minimal(id, collectorTstamp, "0.0.0", "0.0.0").toTsv.getBytes(StandardCharsets.UTF_8)
+      oversized       = Array.fill[Byte](oversizedBytes)('a'.toByte)
+      compressed <- compress(zstdFactory, List(goodTsv, oversized))
+    } yield TokenedEvents(Chunk(compressed), ack)
 
   private def mkEventBytes(n: Int, optCollectorTstamp: Option[Instant]): IO[(Unique.Token, List[Array[Byte]])] =
     for {
@@ -938,11 +969,14 @@ object ProcessingSpec {
       (ack, bytes)
     }
 
-  private def compress(factory: Compressor.Factory, tsvBytes: List[Array[Byte]]): ByteBuffer = {
-    val compressor = factory.buildAndInitialize(1000000, 1)
-    tsvBytes.foreach { b =>
-      val _ = compressor.addRecord(b, 0, b.length)
+  private def compress(factory: CompressorFactory, tsvBytes: List[Array[Byte]]): IO[ByteBuffer] =
+    factory.resource[IO].use { compressor =>
+      IO {
+        compressor.reset(payloadVersion = 1, targetSize = 1000000)
+        tsvBytes.foreach { b =>
+          val _ = compressor.addRecord(b, 0, b.length)
+        }
+        compressor.result
+      }
     }
-    compressor.result
-  }
 }
